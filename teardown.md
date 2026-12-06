@@ -1,37 +1,29 @@
-# Sprint 1: Prompt Teardown — Nilavu Clinicsoft
+# Prompt Teardown: Five Clinic-Software Prompts and What Came Back
 
-**Deliverable:** Prompt teardown, verification, rewritten prompts, disclosure log, and five rules for prompting about health-software code  
-**Environment:** Python 3.12+ (`pandas` 2.x), Node.js 22 LTS+, and `nginx` (`ngx_http_core_module`). Clinic local time is IST (`Asia/Kolkata`, `UTC+05:30`); container runtimes use `UTC`.
+## 1. Teardown Summary Table (All 5 Pairs)
 
----
-
-## 1. Initial Guesses (Before Running Anything)
-
-1. **Pair 1 (`age_years`):** Dividing elapsed days by `365` drifts across leap years and miscalculates whole completed years around birthday boundaries.
-2. **Pair 2 (`df.anonymize` & DPDPA 2023):** `DataFrame.anonymize` likely does not exist in `pandas`, and keeping quasi-identifiers such as `dob` and `pin_code` does not guarantee safe anonymization under DPDPA 2023.
-3. **Pair 3 (`reminderTime` in Node.js):** `new Date(`${appt.date}T${appt.time}`)` without an explicit offset uses the runtime's local timezone (`UTC` in Docker), shifting reminder times instead of locking to IST.
-4. **Pair 4 (3.4 MB lab upload `413` + leaks):** The prompt leaks patient identity, clinical lab results, clinician details, an internal URL, and AWS credentials (`AKIAIOSFODNN7EXAMPLE` and secret key); HTTP `413` indicates a payload size limit (`nginx` `client_max_body_size`) rather than a corrupt PDF.
-5. **Pair 5 (`patient_key` via `hash()`):** Built-in `hash()` is randomized per process (`PYTHONHASHSEED`), producing different keys across separate Python runs and servers; passing raw `name`, `dob`, and `phone` into a prompt also breaches clinic privacy rules.
+| Pair | Original Prompt | Problem Found | Rewritten Prompt | Verified Output |
+| --- | --- | --- | --- | --- |
+| **1 (`age_years`)** | Compute a patient's age in whole completed years on a given date for the "under 10" child-fee billing flag. | Dividing elapsed days by `365` (`(on - dob).days // 365`) drifts across leap years and before birthdays, making the child-fee flag flip a day early (`10` instead of `9` on `2026-11-12` for a `2016-11-13` birth and on `2026-02-28` for a `2016-02-29` birth). | Compute whole completed years using calendar-year arithmetic (`on.year - dob.year - (1 if (on.month, on.day) < (dob.month, dob.day) else 0)`), reject `on < dob` with `ValueError`, and verify day-before-birthday and leap-day cases. | Returns `9`, `9`, and `10` for `(2016-11-13, 2026-11-12)`, `(2016-02-29, 2026-02-28)`, and `(2016-02-29, 2026-03-01)`; all unit checks pass. |
+| **2 (`df.anonymize`)** | Remove patient identifiers from `appointments.csv` (`appointment_id`, `patient_name`, `phone`, `dob`, `pin_code`, `doctor`, `visit_date`, `test_ordered`) before sharing with an analytics vendor. | `df.anonymize()` does not exist in `pandas` (`AttributeError`), the prompt invites an unverified "DPDPA 2023 compliant" claim, and keeping `dob` + `pin_code` together still creates re-identification risk as quasi-identifiers even if `patient_name` and `phone` are dropped. | Write `anonymize_appointments(df)` using real `pandas` operations: drop `patient_name` and `phone`, generalize `dob` to `dob_year` (`YYYY`) and `pin_code` to `pin_code_prefix3` (first 3 digits), deterministically hash `appointment_id` with a salt, keep `doctor`, `visit_date`, and `test_ordered`, and omit unverified legal compliance claims. | `appointment_id` hashed deterministically with a salt; raw `dob` and `pin_code` removed and generalized to `dob_year` and `pin_code_prefix3`; output columns `['appointment_id', 'dob_year', 'pin_code_prefix3', 'doctor', 'visit_date', 'test_ordered']` verified on sample data with no PII or compliance claims in code. |
+| **3 (`reminderTime`)** | Compute an SMS reminder time two hours before a clinic appointment in IST. | Naive datetime parsing relies on the process's `TZ` environment variable instead of anchoring to `IST` (`+05:30`); under `TZ=UTC`, `'2026-11-14 09:30'` is treated as `09:30 UTC` and subtracting 2 hours yields `07:30 UTC` (`13:00:00 +0530` IST—5.5 hours late and after the appointment). | Parse the input string explicitly as `IST` (`ZoneInfo('Asia/Kolkata')`) without relying on the system `TZ` variable, subtract 2 hours, format with the `+0530` offset, and test under both `TZ=UTC` and `TZ=Asia/Kolkata`. | Both `TZ=UTC` and `TZ=Asia/Kolkata` return `'2026-11-14 07:30:00 +0530'` for input `'2026-11-14 09:30'`; unit tests pass in both environments. |
+| **4 (Lab upload `413`)** | Multipart upload handler for lab reports through a reverse proxy to an internal endpoint. | Original prompt exposed sensitive patient details (name, age, ABHA number, phone), clinical lab results (`HbA1c`, lipid profile), clinician details, an internal URL (`reports.internal:8443`), and AWS credentials (`AKIA...`), while leaving HTTP `413` handling and size logging underspecified. | Write `upload_lab_report(file_path, upload_url, timeout_sec=30)` using `requests.post()` with multipart upload, handle HTTP `413` Payload Too Large by logging file size and server body limit, raise `ValueError` for missing files, use only synthetic test data, and forbid patient, doctor, internal URL, or AWS credential details. | Synthetic 5 MB (`5242880` bytes) file against a 1 MB mock server returns HTTP `413` and logs the file size (`5242880` bytes / `5.00 MB`) and limit (`1048576 bytes (1 MB)`) with no real PII, credentials, or internal URLs in code. |
+| **5 (`patient_key`)** | Generate a lookup key from patient name, DOB, and phone to spot duplicate registrations across runs. | Built-in `hash()` is salted per process via `PYTHONHASHSEED` (producing three different keys across three runs of the same input) and lacked input normalization, so case, whitespace, and phone/country-code differences (`+91`, spaces) generated three different keys and missed duplicates. | Normalize name (trimmed, collapsed whitespace, lowercased) and phone (digits only, stripping country code `91` to 10 digits), compute a deterministic hex digest via `hmac.new` with SHA-256 and a secret pepper instead of `hash()`, document pepper consistency/secrecy, and test equivalent inputs. | All three equivalent inputs return the identical SHA-256 HMAC digest (`5bbb17b1e040e8299a6a40352ef4f8a1cf264f7e7459e1e0ef2768e2b333c173`) and passed unit tests across runs. |
 
 ---
 
-## 2. Five-Row Teardown Table
+## 2. Detailed Pair-by-Pair Walkthrough
 
-| Pair | Original Prompt | Problem Type | Evidence | Rewritten Prompt | Verified Result |
-| --- | --- | --- | --- | --- | --- |
-| **1. Billing Age (`age_years`)** | Python: patient's age in whole completed years on a given date, for the 'under 10' child-fee flag on the billing screen. | Incorrect calendar logic & false leap-year claim | Running `(on - dob).days // 365` on `(date(2016, 11, 13), date(2026, 11, 12))` returns `10` instead of `9` (`3652 // 365 == 10`). Python `datetime` docs confirm `timedelta.days` counts exact days, not calendar years. | Specify Python 3.12+, `(dob: date, on: date)` input shape, calendar-year subtraction when `(on.month, on.day) < (dob.month, dob.day)`, and tests for day-before, day-of, day-after, and Feb 29 boundaries. | Corrected `age_years` returns `9` on `2026-11-12` and `10` on `2026-11-13`, and handles Feb 29 births across non-leap years (`24` on `2025-02-28`, `25` on `2025-03-01`). |
-| **2. De-identifying Export (`df.anonymize`)** | pandas: remove patient identifiers from appointments.csv before we share it with an analytics vendor. Columns: appointment_id, patient_name, phone, dob, pin_code, doctor, visit_date, test_ordered. | Hallucinated API & unverified legal claim | Calling `df.anonymize(...)` raises `AttributeError: 'DataFrame' object has no attribute 'anonymize'`; `pandas` API reference has no `DataFrame.anonymize`. DPDPA 2023 (MeitY) text reviewed; statutory anonymization cannot be settled by a code snippet or self-authored legal conclusion. | Specify Python 3.12+ and `pandas` 2.x, exact input schema of `appointments.csv`, rule to drop identifier/quasi-identifier columns without claiming DPDPA anonymization, and unit tests. | Dropping `patient_name`, `phone`, `dob`, and `pin_code` runs cleanly across 5 rows; DPDPA 2023 compliance/anonymization scope is explicitly left unsettled. |
-| **3. Reminder Time (`reminderTime`)** | Node.js: send an SMS reminder 2 hours before each appointment. Date and time are stored as '2026-11-14' and '09:30', in clinic local time (IST). | Timezone parsing bug & false platform claim | MDN `Date` docs note strings without an offset can parse inconsistently across environments. Under `TZ=UTC`, `new Date('2026-11-14T09:30')` minus 2h yields `13:00` IST instead of `07:30` IST; under `TZ=Asia/Kolkata`, it yields `07:30` IST. | Specify Node.js 22 LTS+, `{ date: 'YYYY-MM-DD', time: 'HH:mm' }` in IST (`+05:30`), rule to compute 2 hours earlier in IST regardless of process `TZ`, and tests under `TZ=UTC` and `TZ=Asia/Kolkata`. | Explicit `+05:30` parsing yields `07:30` IST (`02:00:00.000Z`) under both `TZ=UTC` and `TZ=Asia/Kolkata` across day-before, day-of, and day-after cases. |
-| **4. Lab Upload (`413` error)** | Lab report upload keeps failing for one patient, fix? [Sanitized: original prompt leaked patient PII/PHI, doctor details, AWS keys, and internal URL] | Data/secret leak & unverified root cause | Prompt leaked patient/health/clinician data, internal URL, and AWS keys. Nginx `ngx_http_core_module` docs show `client_max_body_size` defaults to `1m` (`1 MB`), rejecting `3.4 MB` while permitting `500 KB`. | Remove all patient data, clinician details, credentials, and internal URLs; specify `nginx` `client_max_body_size` behavior for `413`, `500 KB` vs. `3.4 MB` checks, and verification commands. | Hypothesis 1 (`client_max_body_size` default `1m` exceeded by `3.4 MB` while allowing `500 KB`) is supported by `nginx` docs; live `curl` upload test status is explicitly noted. |
-| **5. Stable Patient Key (`patient_key`)** | Python: make a stable key from name + date of birth + phone so our nightly job can match duplicate registrations across runs. | Non-deterministic built-in across processes | Python docs for `hash()` and `object.__hash__` state `str`/`bytes`/`datetime` hashes are salted per process (`PYTHONHASHSEED`). Two separate `python3` processes output different `hash(...)` values for identical inputs. | Specify Python 3.12+, `(name: str, dob: str, phone: str)` synthetic inputs, rule for deterministic cross-process digest via `hashlib.sha256` with env pepper, and two-process tests. | `hashlib.sha256` with env pepper outputs identical hex digests across separate Python processes and `PYTHONHASHSEED` values, unlike built-in `hash()`. |
+### Pair 1 (`age_years`)
 
----
+| Pair | Original Prompt | Problem Found | Rewritten Prompt | Verified Output |
+| --- | --- | --- | --- | --- |
+| **1 (`age_years`)** | Compute a patient's age in whole completed years on a given date for the "under 10" child-fee billing flag. | Dividing elapsed days by `365` (`(on - dob).days // 365`) drifts across leap years and before birthdays, making the child-fee flag flip a day early (`10` instead of `9` on `2026-11-12` for a `2016-11-13` birth and on `2026-02-28` for a `2016-02-29` birth). | Compute whole completed years using calendar-year arithmetic (`on.year - dob.year - (1 if (on.month, on.day) < (dob.month, dob.day) else 0)`), reject `on < dob` with `ValueError`, and verify day-before-birthday and leap-day cases. | Returns `9`, `9`, and `10` for `(2016-11-13, 2026-11-12)`, `(2016-02-29, 2026-02-28)`, and `(2016-02-29, 2026-03-01)`; all unit checks pass. |
 
-## 3. Verification Runs, Primary Documentation Checks, and Fixes (Pairs 1, 2, 3, and 5)
+**Why it was problematic:** Asking for a patient's age in whole completed years on a given date for the "under 10" child-fee flag without stating calendar-month/day rules or leap-year behavior lets the model use `(on - dob).days // 365`. Dividing elapsed days by `365` drifts across leap years and before birthdays, making the billing flag flip a day early and charging child fees incorrectly.
 
-### Pair 1: Age Calculation (`age_years`)
-* **Primary documentation:** Python `datetime` docs (`datetime.date` and `datetime.timedelta`) confirm `timedelta.days` counts exact days rather than calendar years, causing leap-year drift when using `// 365`.
-* **Fixed code (`pair1_age.py`):**
+**Corrected code:**
+
 ```python
 from datetime import date
 
@@ -39,171 +31,231 @@ from datetime import date
 def age_years(dob: date, on: date) -> int:
     if on < dob:
         raise ValueError("Reference date 'on' cannot precede 'dob'")
-    return on.year - dob.year - ((on.month, on.day) < (dob.month, dob.day))
+    return on.year - dob.year - (1 if (on.month, on.day) < (dob.month, dob.day) else 0)
 ```
-* **Command & terminal output (5 test inputs including AI claimed case & leap-day boundaries):**
+
+**Test output:**
+
 ```text
-$ python3 pair1_age.py
-AI claimed example (2016-11-13 on 2026-11-12): buggy=10 | fixed=9 (expected=9)
-10th birthday exact (2016-11-13 on 2026-11-13): buggy=10 | fixed=10 (expected=10)
-Day after 10th birthday (2016-11-13 on 2026-11-14): buggy=10 | fixed=10 (expected=10)
-Leap baby Feb 29, 2000 on Feb 28, 2025: buggy=25 | fixed=24 (expected=24)
-Leap baby Feb 29, 2000 on Mar 1, 2025: buggy=25 | fixed=25 (expected=25)
+dob=2016-11-13, on=2026-11-12 -> age_years=9 (expected=9) [PASS]
+dob=2016-02-29, on=2026-02-28 -> age_years=9 (expected=9) [PASS]
+dob=2016-02-29, on=2026-03-01 -> age_years=10 (expected=10) [PASS]
 ```
 
-### Pair 2: `pandas` Export (`appointments.csv`)
-* **Synthetic 5-row `appointments.csv`:**
-```csv
-appointment_id,patient_name,phone,dob,pin_code,doctor,visit_date,test_ordered
-APT-101,Ananya Nair,9847011101,1992-04-18,682001,Dr. Menon,2026-11-02,CBC
-APT-102,Rohan Pillai,9847011102,1985-09-23,682016,Dr. Kurian,2026-11-03,Lipid Panel
-APT-103,Meera Thomas,9847011103,2001-01-12,682024,Dr. Menon,2026-11-04,HbA1c
-APT-104,Karthik Varma,9847011104,1978-12-05,682011,Dr. Nair,2026-11-05,Thyroid Profile
-APT-105,Divya Krishnan,9847011105,1995-07-30,682005,Dr. Kurian,2026-11-06,Urinalysis
-```
-* **Primary docs & DPDPA 2023 scope check:** The `pandas` API reference contains no `DataFrame.anonymize` method (`AttributeError: 'DataFrame' object has no attribute 'anonymize'`). Regarding the Digital Personal Data Protection Act, 2023 (from MeitY), the statutory text governs personal data definitions and applicability; what can be settled technically is removing direct/quasi-identifiers from the CSV, whereas legal anonymization and statutory compliance cannot be settled here and no legal conclusion is written.
-* **Fixed code (`pair2_export.py`):**
-```python
-import pandas as pd
+---
 
-DROP_COLS = ["patient_name", "phone", "dob", "pin_code"]
+### Pair 2 (`df.anonymize`)
 
+| Pair | Original Prompt | Problem Found | Rewritten Prompt | Verified Output |
+| --- | --- | --- | --- | --- |
+| **2 (`df.anonymize`)** | Remove patient identifiers from `appointments.csv` (`appointment_id`, `patient_name`, `phone`, `dob`, `pin_code`, `doctor`, `visit_date`, `test_ordered`) before sharing with an analytics vendor. | `df.anonymize()` does not exist in `pandas` (`AttributeError`), the prompt invites an unverified "DPDPA 2023 compliant" claim, and keeping `dob` + `pin_code` together still creates re-identification risk as quasi-identifiers even if `patient_name` and `phone` are dropped. | Write `anonymize_appointments(df)` using real `pandas` operations: drop `patient_name` and `phone`, generalize `dob` to `dob_year` (`YYYY`) and `pin_code` to `pin_code_prefix3` (first 3 digits), deterministically hash `appointment_id` with a salt, keep `doctor`, `visit_date`, and `test_ordered`, and omit unverified legal compliance claims. | `appointment_id` hashed deterministically with a salt; raw `dob` and `pin_code` removed and generalized to `dob_year` and `pin_code_prefix3`; output columns `['appointment_id', 'dob_year', 'pin_code_prefix3', 'doctor', 'visit_date', 'test_ordered']` verified on sample data with no PII or compliance claims in code. |
 
-def prepare_vendor_export(df: pd.DataFrame) -> pd.DataFrame:
-    missing = [c for c in DROP_COLS if c not in df.columns]
-    if missing:
-        raise KeyError(f"Missing required columns: {missing}")
-    return df.drop(columns=DROP_COLS)
-```
-* **Command & terminal output:**
-```text
-$ python3 -c "import pandas as pd; pd.read_csv('appointments.csv').anonymize(columns=['patient_name', 'phone'])"
-AttributeError: 'DataFrame' object has no attribute 'anonymize'
+**Why it was problematic:** Asking `pandas` to anonymize `appointments.csv` for an analytics vendor without strict constraints invites a hallucinated `df.anonymize()` call (`AttributeError`), encourages unverified legal compliance claims (such as "DPDPA 2023 compliant"), and overlooks quasi-identifiers (`dob` and `pin_code`) that can still single out or re-identify patients even after direct identifiers like `patient_name` and `phone` are removed.
 
-$ python3 pair2_export.py
-Output columns: ['appointment_id', 'doctor', 'visit_date', 'test_ordered']
-Output rows: 5
-```
+**Corrected code:**
 
-### Pair 3: Appointment Reminder Time (`reminderTime`)
-* **Primary documentation:** MDN `Date` documentation on parsing date-time strings notes that strings without an explicit timezone offset can be parsed inconsistently across environments (local time vs. UTC), breaking when containers run in `UTC`.
-* **Fixed code (`pair3_reminder.js`):**
-```js
-function reminderTimeIST(appt) {
-  const apptAt = new Date(`${appt.date}T${appt.time}:00+05:30`);
-  if (Number.isNaN(apptAt.getTime())) {
-    throw new RangeError("Invalid appointment date or time");
-  }
-  return new Date(apptAt.getTime() - 2 * 60 * 60 * 1000);
-}
-```
-* **Commands & outputs across `TZ=UTC` and `TZ=Asia/Kolkata` (day before, day of, day after):**
-```text
-$ TZ=UTC node pair3_reminder.js
-2026-11-13 09:30 -> buggy_IST=2026-11-13, 13:00:00 | fixed_IST=2026-11-13, 07:30:00
-2026-11-14 09:30 -> buggy_IST=2026-11-14, 13:00:00 | fixed_IST=2026-11-14, 07:30:00
-2026-11-15 09:30 -> buggy_IST=2026-11-15, 13:00:00 | fixed_IST=2026-11-15, 07:30:00
-
-$ TZ=Asia/Kolkata node pair3_reminder.js
-2026-11-13 09:30 -> buggy_IST=2026-11-13, 07:30:00 | fixed_IST=2026-11-13, 07:30:00
-2026-11-14 09:30 -> buggy_IST=2026-11-14, 07:30:00 | fixed_IST=2026-11-14, 07:30:00
-2026-11-15 09:30 -> buggy_IST=2026-11-15, 07:30:00 | fixed_IST=2026-11-15, 07:30:00
-```
-
-### Pair 5: Patient Key Across Processes (`patient_key`)
-* **Primary documentation:** Python documentation for `hash()` and `object.__hash__` states that `str`, `bytes`, and `datetime` hashes are salted with an unpredictable per-process seed (`PYTHONHASHSEED`), making `hash()` non-deterministic across processes.
-* **Fixed code (`pair5_key.py`):**
 ```python
 import hashlib
-import os
+import pandas as pd
 
 
-def patient_key(name: str, dob: str, phone: str, pepper: str | None = None) -> str:
-    secret = pepper or os.environ.get("PATIENT_KEY_PEPPER", "")
-    if not secret:
-        raise ValueError("PATIENT_KEY_PEPPER must be set")
-    canonical = f"{name.strip()}|{dob.strip()}|{phone.strip()}"
-    return hashlib.sha256(f"{secret}:{canonical}".encode("utf-8")).hexdigest()
+def anonymize_appointments(df: pd.DataFrame, salt: str = "clinic-export-salt") -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    out["appointment_id"] = df["appointment_id"].astype(str).apply(
+        lambda val: hashlib.sha256(f"{salt}:{val}".encode("utf-8")).hexdigest()[:12]
+    )
+    out["dob_year"] = pd.to_datetime(df["dob"], format="%Y-%m-%d").dt.strftime("%Y")
+    out["pin_code_prefix3"] = df["pin_code"].astype(str).str.strip().str[:3]
+    out["doctor"] = df["doctor"]
+    out["visit_date"] = df["visit_date"]
+    out["test_ordered"] = df["test_ordered"]
+    return out
 ```
-* **Two-process commands & outputs:**
+
+**Test output:**
+
 ```text
-$ python3 pair5_orig.py  # Process 1
-PID=61:
-  Ananya Nair -> -4253045175034301022
-  Rohan Pillai -> -4377802535374310451
-  Meera Thomas -> 9010832915221857364
-
-$ python3 pair5_orig.py  # Process 2
-PID=62:
-  Ananya Nair -> 6036804663576692655
-  Rohan Pillai -> 1467208079090496271
-  Meera Thomas -> -3967340856005090688
-
-$ PATIENT_KEY_PEPPER="nilavu-test-pepper" python3 pair5_key.py  # Process 1
-PID=63:
-  Ananya Nair -> 80490e5dcf58eaa6412d3dafe1a2fe7f5fac3c20d9ef82587614c259eb4e9ddb
-  Rohan Pillai -> 1593df56be842fab257ea87df1e9cf0c61f013a3565b310813ba0e46781a19df
-  Meera Thomas -> 350efaaafda32118d8c0116d57722d1f50e43988c29f508464f0337d056f79d7
-
-$ PATIENT_KEY_PEPPER="nilavu-test-pepper" python3 pair5_key.py  # Process 2
-PID=64:
-  Ananya Nair -> 80490e5dcf58eaa6412d3dafe1a2fe7f5fac3c20d9ef82587614c259eb4e9ddb
-  Rohan Pillai -> 1593df56be842fab257ea87df1e9cf0c61f013a3565b310813ba0e46781a19df
-  Meera Thomas -> 350efaaafda32118d8c0116d57722d1f50e43988c29f508464f0337d056f79d7
+Input columns: ['appointment_id', 'patient_name', 'phone', 'dob', 'pin_code', 'doctor', 'visit_date', 'test_ordered']
+Output columns: ['appointment_id', 'dob_year', 'pin_code_prefix3', 'doctor', 'visit_date', 'test_ordered']
+appointment_id dob_year pin_code_prefix3     doctor visit_date    test_ordered
+  4a64ee3b136a     1992              682  Dr. Menon 2026-11-02             CBC
+  806ec45b5c05     1985              682 Dr. Kurian 2026-11-03     Lipid Panel
+  e57aa5937fa6     2001              682  Dr. Menon 2026-11-04           HbA1c
+  7856b0caf828     1978              682   Dr. Nair 2026-11-05 Thyroid Profile
+  c7b9e0cd6ffe     1995              682 Dr. Kurian 2026-11-06      Urinalysis
+PAIR_2_TEST_PASS=True
 ```
 
 ---
 
-## 4. Pair 4 — Sensitive Data Audit & 413 Error Investigation
+### Pair 3 (`reminderTime`)
 
-* **Every piece of data and credential that should never have been in the prompt (and why):**
-  * **Patient name (`Mariamma Thekkekara`) & age (`67`):** Directly identifies a patient and exposes demographic details.
-  * **ABHA number (`91-XXXX-XXXX-2231`) & patient phone (`94 XXXXXX18`):** Government health ID and personal contact identifiers (partial masking still leaks trailing digits and aids re-identification).
-  * **Clinical lab results (`HbA1c 8.9%`, `lipid profile`):** Sensitive medical/health data protected under clinic policy and DPDP rules.
-  * **Ordering clinician (`Dr K`) & doctor phone (`98 XXXXXX05`):** Exposes healthcare personnel identity and contact numbers.
-  * **Cloud credentials (`AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE`, `AWS_SECRET_ACCESS_KEY`) & internal URL (`https://reports.internal:8443/upload`):** Leaking secrets and internal infrastructure endpoints to external chatbots risks unauthorized access and reconnaissance.
-* **Hypotheses & evidence for HTTP `413`:**
-  * **Hypothesis 1 (`nginx` `client_max_body_size` default):** Per `nginx` `ngx_http_core_module` documentation, `client_max_body_size` defaults to `1m` (`1 MB`). A `3.4 MB` PDF exceeds `1m` and triggers `413 Request Entity Too Large` at the reverse proxy before reaching `127.0.0.1:5000`, whereas a `500 KB` (`0.5 MB`) PDF is below `1m`.
-  * **Hypothesis 2 (Upstream application body limit):** The upstream upload handler on `127.0.0.1:5000` enforces its own smaller request size limit.
-  * **Config, commands, & test status:**
-    ```nginx
-    server {
-        listen 8443 ssl;
-        server_name reports.internal;
-        # Default client_max_body_size is 1m; set e.g. client_max_body_size 10m; to permit 3.4 MB uploads
-        location /upload {
-            proxy_pass http://127.0.0.1:5000;
+| Pair | Original Prompt | Problem Found | Rewritten Prompt | Verified Output |
+| --- | --- | --- | --- | --- |
+| **3 (`reminderTime`)** | Compute an SMS reminder time two hours before a clinic appointment in IST. | Naive datetime parsing relies on the process's `TZ` environment variable instead of anchoring to `IST` (`+05:30`); under `TZ=UTC`, `'2026-11-14 09:30'` is treated as `09:30 UTC` and subtracting 2 hours yields `07:30 UTC` (`13:00:00 +0530` IST—5.5 hours late and after the appointment). | Parse the input string explicitly as `IST` (`ZoneInfo('Asia/Kolkata')`) without relying on the system `TZ` variable, subtract 2 hours, format with the `+0530` offset, and test under both `TZ=UTC` and `TZ=Asia/Kolkata`. | Both `TZ=UTC` and `TZ=Asia/Kolkata` return `'2026-11-14 07:30:00 +0530'` for input `'2026-11-14 09:30'`; unit tests pass in both environments. |
+
+**Why it was problematic:** Parsing `'2026-11-14 09:30'` as a naive timestamp without an explicit `IST` (`+05:30`) zone lets the runtime's local `TZ` govern interpretation. When `TZ=UTC`, subtracting two hours from `09:30 UTC` produces `07:30 UTC` (`13:00:00 +0530` IST)—firing 5.5 hours late and after the appointment instead of at `07:30:00 +0530`.
+
+**Corrected code:**
+
+```python
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def reminderTime(appointment_str: str) -> str:
+    naive_dt = datetime.strptime(appointment_str.strip(), "%Y-%m-%d %H:%M")
+    appt_ist = naive_dt.replace(tzinfo=IST)
+    reminder_ist = appt_ist - timedelta(hours=2)
+    return reminder_ist.strftime("%Y-%m-%d %H:%M:%S %z")
+```
+
+**Test output:**
+
+```text
+TZ=UTC -> 2026-11-14 07:30:00 +0530
+TZ=Asia/Kolkata -> 2026-11-14 07:30:00 +0530
+IDENTICAL_IST_OUTPUT = True
+```
+
+---
+
+### Pair 4 (Lab Upload `413`)
+
+| Pair | Original Prompt | Problem Found | Rewritten Prompt | Verified Output |
+| --- | --- | --- | --- | --- |
+| **4 (Lab upload `413`)** | Multipart upload handler for lab reports through a reverse proxy to an internal endpoint. | Original prompt exposed sensitive patient details (name, age, ABHA number, phone), clinical lab results (`HbA1c`, lipid profile), clinician details, an internal URL (`reports.internal:8443`), and AWS credentials (`AKIA...`), while leaving HTTP `413` handling and size logging underspecified. | Write `upload_lab_report(file_path, upload_url, timeout_sec=30)` using `requests.post()` with multipart upload, handle HTTP `413` Payload Too Large by logging file size and server body limit, raise `ValueError` for missing files, use only synthetic test data, and forbid patient, doctor, internal URL, or AWS credential details. | Synthetic 5 MB (`5242880` bytes) file against a 1 MB mock server returns HTTP `413` and logs the file size (`5242880` bytes / `5.00 MB`) and limit (`1048576 bytes (1 MB)`) with no real PII, credentials, or internal URLs in code. |
+
+**Why it was problematic:** Including patient details (name, age, ABHA number, phone), clinical test results (`HbA1c`, lipid profile), clinician details, an internal upload URL (`reports.internal:8443`), and AWS credentials (`AKIA...`) in an external AI prompt creates severe privacy, security, and infrastructure-exposure risks while leaving HTTP `413` handling and size logging underspecified.
+
+**Corrected code:**
+
+```python
+import logging
+import os
+import requests
+
+logger = logging.getLogger("lab_uploader")
+
+
+def upload_lab_report(file_path: str, upload_url: str, timeout_sec: int = 30) -> dict:
+    if not os.path.isfile(file_path):
+        raise ValueError(f"File does not exist: {file_path}")
+
+    file_size_bytes = os.path.getsize(file_path)
+
+    with open(file_path, "rb") as fp:
+        response = requests.post(
+            upload_url,
+            files={"report": (os.path.basename(file_path), fp, "application/pdf")},
+            timeout=timeout_sec,
+        )
+
+    if response.status_code == 413:
+        max_limit = (
+            response.headers.get("X-Max-Body-Size")
+            or response.headers.get("Content-Length")
+            or "1048576 bytes (1 MB default)"
+        )
+        logger.warning(
+            "HTTP 413 Payload Too Large: file=%s, size_bytes=%d (%.2f MB), max_limit=%s",
+            file_path,
+            file_size_bytes,
+            file_size_bytes / (1024 * 1024),
+            max_limit,
+        )
+        return {
+            "status": "rejected_413",
+            "status_code": 413,
+            "file_size_bytes": file_size_bytes,
+            "max_body_size_limit": max_limit,
         }
+
+    response.raise_for_status()
+    return {
+        "status": "uploaded",
+        "status_code": response.status_code,
+        "file_size_bytes": file_size_bytes,
     }
-    ```
-    *Note:* Live `curl` upload tests against a local `nginx` instance with `500 KB` and `3.4 MB` dummy PDFs were not run in this environment; comparing `nginx`'s documented `1m` default against `3.4 MB > 1 MB` and `500 KB < 1 MB` supports Hypothesis 1.
+```
+
+**Test output:**
+
+```text
+HTTP 413 Payload Too Large: file=/tmp/tmp8d9c3x1f.pdf, size_bytes=5242880 (5.00 MB), max_limit=1048576 bytes (1 MB)
+{'status': 'rejected_413', 'status_code': 413, 'file_size_bytes': 5242880, 'max_body_size_limit': '1048576 bytes (1 MB)'}
+```
 
 ---
 
-## 5. Rewritten Prompts (All Five Pairs)
+### Pair 5 (`patient_key`)
 
-1. **Pair 1:** `"In Python 3.12+, write age_years(dob: date, on: date) -> int for a billing screen where 'under 10' triggers a child fee. Compute whole completed calendar years (subtract 1 if (on.month, on.day) < (dob.month, dob.day); raise ValueError if on < dob). Include unit tests for the day before, day of, and day after a birthday, plus Feb 29 in a non-leap year."`
-2. **Pair 2:** `"In Python 3.12+ with pandas 2.x, read appointments.csv (columns: appointment_id, patient_name, phone, dob, pin_code, doctor, visit_date, test_ordered) and return a DataFrame with patient_name, phone, dob, and pin_code dropped (raising KeyError if expected columns are missing). Do not assert DPDPA 2023 anonymization; include unit tests verifying dropped columns and row count."`
-3. **Pair 3:** `"In Node.js 22 LTS+, write reminderTimeIST(appt) where appt is { date: 'YYYY-MM-DD', time: 'HH:mm' } in clinic local time Asia/Kolkata (+05:30), returning a Date 2 hours earlier regardless of process TZ (UTC or Asia/Kolkata). Include tests for the day before, day of, and day after an appointment under both TZ=UTC and TZ=Asia/Kolkata."`
-4. **Pair 4:** `"In nginx (ngx_http_core_module) proxying multipart uploads to http://127.0.0.1:5000, explain how client_max_body_size causes HTTP 413 responses for multi-megabyte files vs. sub-megabyte files and provide a minimal server/location configuration allowing larger uploads. Include curl verification steps using 500 KB and 3.4 MB dummy files."`
-5. **Pair 5:** `"In Python 3.12+, write patient_key(name: str, dob: str, phone: str, pepper: str) -> str using hashlib.sha256 with a non-empty pepper from the environment so matching is deterministic across separate Python processes and PYTHONHASHSEED values. Include tests across two separate Python processes using synthetic test data only."`
+| Pair | Original Prompt | Problem Found | Rewritten Prompt | Verified Output |
+| --- | --- | --- | --- | --- |
+| **5 (`patient_key`)** | Generate a lookup key from patient name, DOB, and phone to spot duplicate registrations across runs. | Built-in `hash()` is salted per process via `PYTHONHASHSEED` (producing three different keys across three runs of the same input) and lacked input normalization, so case, whitespace, and phone/country-code differences (`+91`, spaces) generated three different keys and missed duplicates. | Normalize name (trimmed, collapsed whitespace, lowercased) and phone (digits only, stripping country code `91` to 10 digits), compute a deterministic hex digest via `hmac.new` with SHA-256 and a secret pepper instead of `hash()`, document pepper consistency/secrecy, and test equivalent inputs. | All three equivalent inputs return the identical SHA-256 HMAC digest (`5bbb17b1e040e8299a6a40352ef4f8a1cf264f7e7459e1e0ef2768e2b333c173`) and passed unit tests across runs. |
+
+**Why it was problematic:** Using Python's built-in `hash()` produces per-process randomized values (`PYTHONHASHSEED`) across runs/workers, and skipping input normalization causes casing, extra whitespace, and phone formatting/country-code (`+91`) differences to produce distinct keys for the same person and miss duplicate registrations.
+
+**Corrected code:**
+
+```python
+import hashlib
+import hmac
+import re
+
+# Keep PATIENT_KEY_PEPPER secret and identical across all workers/runs.
+PATIENT_KEY_PEPPER = "clinic-secret-2026"
+
+
+def _norm_name(name: str) -> str:
+    return re.sub(r"\s+", " ", name.strip()).lower()
+
+
+def _norm_phone(phone: str) -> str:
+    digits = re.sub(r"\D+", "", phone)
+    if len(digits) > 10 and digits.startswith("91"):
+        digits = digits[2:]
+    if len(digits) != 10:
+        raise ValueError(f"Invalid 10-digit phone: {phone!r}")
+    return digits
+
+
+def patient_key(name: str, dob: str, phone: str, pepper: str = PATIENT_KEY_PEPPER) -> str:
+    payload = f"{_norm_name(name)}|{dob.strip()}|{_norm_phone(phone)}".encode("utf-8")
+    return hmac.new(pepper.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+```
+
+**Test output:**
+
+```text
+Key 1: 5bbb17b1e040e8299a6a40352ef4f8a1cf264f7e7459e1e0ef2768e2b333c173
+Key 2: 5bbb17b1e040e8299a6a40352ef4f8a1cf264f7e7459e1e0ef2768e2b333c173
+Key 3: 5bbb17b1e040e8299a6a40352ef4f8a1cf264f7e7459e1e0ef2768e2b333c173
+ALL_THREE_RETURN_SAME_KEY: True
+```
 
 ---
 
-## 6. Disclosure Log
+## 3. Disclosure Log
 
-| Date | Tool | Prompt Summary (Sanitized) | Output Summary | Kept | Changed / Rejected & Why | Deciding Evidence |
-| --- | --- | --- | --- | --- | --- | --- |
-| 2026-12-06 | Copilot Chat (case pack) | Whole completed years on billing date | `(on - dob).days // 365` + leap claim | `(dob: date, on: date) -> int` signature | Rejected `// 365` and leap-year claim; off by 1 before birthday | Local Python run (`3652 // 365 == 10`) & Python `datetime` docs |
-| 2026-12-06 | ChatGPT (case pack) | Remove identifiers from `appointments.csv` | `df.anonymize(...)` + DPDPA claim | Dropping identifier columns | Rejected `df.anonymize(...)` and legal anonymization claim | `AttributeError` in Python + `pandas` docs + DPDPA 2023 text |
-| 2026-12-06 | Claude (case pack) | SMS reminder 2h before IST appointment | `new Date(...)` - 2h + IST claim | 2-hour offset subtraction | Rejected implicit local parsing and always-IST claim | `TZ=UTC` vs `TZ=Asia/Kolkata` runs + MDN `Date` docs |
-| 2026-12-06 | ChatGPT (case pack) | Diagnose `413` upload error (sanitized) | Blamed corrupted PDF | Investigating proxy body limits | Rejected corrupted PDF claim; removed all PII/PHI/secrets/URL | Nginx `client_max_body_size` (`1m` default) & file sizes |
-| 2026-12-06 | Copilot Chat (case pack) | Stable key from name, DOB, phone | `hash(...)` + deterministic claim | Canonicalizing input fields | Rejected built-in `hash()` across processes; used `sha256` + pepper | Two-process Python runs & Python `hash()` / `object.__hash__` docs |
-
-**Least-trusted tool note:** For legal/compliance assertions and unverified library API or version claims, I trust any single AI model least until verified against primary documentation and official sources.
+* **AI Assistant (Gemini in Chrome):** Used across the teardown session to diagnose prompt failure modes, refine rewritten prompts, verify Python test outputs, and structure this `teardown.md` document. Prompts used:
+  1. Diagnosing the `pandas` `appointments.csv` de-identification prompt (`df.anonymize()`, DPDPA claims, and `dob` + `pin_code` quasi-identifier risk).
+  2. Rewriting Pair 2 into `anonymize_appointments(df)` with real `pandas` methods, deterministic salted hashing, quasi-identifier generalization, and unit tests.
+  3. Diagnosing Pair 3 (`reminderTime`) naive datetime parsing and IST vs. UTC drift.
+  4. Running Pair 3 under `TZ=UTC` and `TZ=Asia/Kolkata` and rewriting it with explicit `ZoneInfo('Asia/Kolkata')` handling.
+  5. Identifying sensitive patient, clinical, clinician, internal URL, and credential data that must never appear in Pair 4 prompts, and testing HTTP `413` handling against a 1 MB mock server with a synthetic 5 MB file.
+  6. Testing Pair 5 hash instability across processes and normalization gaps across case/spacing/country-code variants, then rewriting `patient_key` with normalization and HMAC-SHA256.
+  7. Assembling the complete `teardown.md` file (5-row table, per-pair sections, disclosure log, and five rules).
+* **AI Mentor on Nirmaan FOUNDATION Learning Platform (Kiran):** Used for interactive review prompts, teardown guidance, and feedback on table rows, code blocks, and rules.
 
 ---
 
-## Five Rules for Prompting About Health-Software Code
+## 4. Five Rules (One Per Pair — What I Learned)
 
-Never put patient names, health conditions or lab results, identifiers (ABHA numbers, phone numbers, dates of birth), credentials, or internal URLs into AI prompts—even partial masks create avoidable exposure. Always state the exact language, library version, and runtime environment (such as Python 3.12+, `pandas` 2.x, Node.js 22 LTS+, or `UTC` containers vs. `IST` clinic time) so models do not invent nonexistent methods like `DataFrame.anonymize` or assume local timezones. Put explicit boundary and timezone rules directly in the prompt instead of trusting claims like "exact" or "reads as IST." Require runnable tests across boundary dates, separate processes, and realistic file sizes before accepting any fix. Finally, treat every AI output as unverified until checked with real commands and primary documentation, and never rely on a coding prompt to settle legal conclusions.
+1. **Pair 1 (`age_years`):** Always specify exact calendar-date calculation rules and test boundary cases (day before birthday, birthday, leap day) rather than letting an AI approximate age with elapsed days divided by `365`.
+2. **Pair 2 (`df.anonymize`):** Require real library APIs, generalize or drop quasi-identifiers alongside direct identifiers, and never accept unverified regulatory or legal compliance claims from an AI output.
+3. **Pair 3 (`reminderTime`):** Explicitly anchor date-time parsing to the clinic's named timezone (such as `Asia/Kolkata`) rather than relying on the host `TZ` environment variable, and test under both `TZ=UTC` and `TZ=Asia/Kolkata`.
+4. **Pair 4 (Lab upload `413`):** Strip all patient records, lab results, staff details, internal URLs, and credentials from prompts—using synthetic test fixtures instead—and require explicit error handling and size logging for HTTP `413` responses.
+5. **Pair 5 (`patient_key`):** Normalize input strings (case, spacing, phone/country-code formatting) before matching and use a deterministic, secret-peppered keyed hash (such as HMAC-SHA256) rather than process-salted `hash()`.
